@@ -661,8 +661,9 @@ class FileSearchGUI(QMainWindow):
         menu.setStyleSheet(
             """
             QMenu {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
+                background-color: #1F2937;
+                color: #F9FAFB;
+                border: 1px solid #374151;
                 border-radius: 4px;
                 padding: 2px;
             }
@@ -670,16 +671,17 @@ class FileSearchGUI(QMainWindow):
                 padding: 4px 6px;
                 margin: 2px 0;
                 border-radius: 2px;
+                color: #F9FAFB;
                 background-color: transparent;
             }
             QMenu::item:selected {
-                background-color: #EFF6FF;
-                color: #0F172A;
+                background-color: #374151;
+                color: #FFFFFF;
             }
             QMenu::separator {
                 height: 1px;
                 margin: 2px 4px;
-                background: #E5E7EB;
+                background: #4B5563;
             }
             """
         )
