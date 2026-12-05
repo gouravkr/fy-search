@@ -868,25 +868,6 @@ class FileSearchGUI(QMainWindow):
         self.view.setShowGrid(False)
         self.view.setAlternatingRowColors(True)
         self.view.verticalHeader().setVisible(False)
-        self.view.setStyleSheet(
-            """
-            QTableView {
-                background-color: #FFFFFF;
-                alternate-background-color: #F8FAFC;
-                border: 1px solid #E5E7EB;
-                gridline-color: #EEF2F7;
-                selection-background-color: #E8F1FF;
-                selection-color: #0F172A;
-            }
-            QTableView::item {
-                border-right: 1px solid rgba(148, 163, 184, 0.08);
-                padding: 4px 6px;
-            }
-            QTableView::item:selected {
-                border-right: 1px solid rgba(59, 130, 246, 0.10);
-            }
-            """
-        )
         self.rename_delegate = RenameDelegate(self.view)
         self.view.setItemDelegateForColumn(0, self.rename_delegate)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -906,24 +887,6 @@ class FileSearchGUI(QMainWindow):
         self.view.setColumnWidth(0, 260)
         self.view.setColumnWidth(1, 56)
         self.view.setColumnWidth(2, 520)
-        header.setStyleSheet(
-            """
-            QHeaderView::section {
-                background-color: #F8FAFC;
-                padding: 4px 6px;
-                border: 0;
-                border-bottom: 1px solid #E5E7EB;
-                border-right: 1px solid rgba(148, 163, 184, 0.10);
-                font-weight: bold;
-            }
-            QHeaderView::section:first {
-                border-left: 0;
-            }
-            QHeaderView::section:last {
-                border-right: 0;
-            }
-            """
-        )
         header.sectionClicked.connect(self.handle_header_sort)
         main_layout.addWidget(self.view)
 
