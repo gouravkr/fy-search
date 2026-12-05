@@ -37,6 +37,7 @@ fy-search = "fy_search.app:run"
 
 [dependency-groups]
 dev = [
+    "py-spy>=0.3.14",
     "pyinstaller>=6.15",
     "watchfiles>=1.1",
 ]

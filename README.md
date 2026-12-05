@@ -35,6 +35,40 @@ Run the production entrypoint:
 uv run python -m fy_search
 ```
 
+## Profiling Search Performance
+
+To profile the non-GUI search engine, use the dedicated harness in `scripts/profile_search.py`.
+
+Install dev dependencies first:
+
+```bash
+uv sync --group dev
+```
+
+Run the harness directly for a quick baseline:
+
+```bash
+uv run python scripts/profile_search.py --root ~/some/large/tree --pattern report --search-type files
+```
+
+Record a flamegraph with `py-spy`:
+
+```bash
+uv run py-spy record -o profile.svg -- python scripts/profile_search.py --root ~/some/large/tree --pattern report --search-type files
+```
+
+Use the live text view for quick hotspot checks:
+
+```bash
+uv run py-spy top -- python scripts/profile_search.py --root ~/some/large/tree --pattern report --search-type files
+```
+
+Suggested comparison passes:
+
+- Plain-text search without metadata filters for traversal baseline
+- `--regex` to measure regex overhead
+- `--days`, `--min-file-size`, or `--max-file-size` to highlight `stat()` cost
+
 ## Development Guidelines
 
 * This application uses uv for dependency management. It is recommended to use the same to avoid any conflicts.
