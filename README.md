@@ -95,3 +95,6 @@ Linux packaging helpers are included in `packaging/linux/`:
 - `packaging/linux/deb/build.sh` wraps the bundle as a `.deb`
 
 Build Linux artifacts on Linux. Do not cross-build them from Windows.
+
+To build using Nuitka, run `uv run python packaging/build_nuitka.py` from the root directory.
+Ensure python3.13-devel package is installed on the system and ensure Nuitka supports the Python version being used. Sometimes the latest version is not supported.

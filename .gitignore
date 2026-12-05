@@ -7,3 +7,5 @@ build/
 dist/
 __main__.dist
 profile*
+.directory
+nuitka-crash-report.xml
