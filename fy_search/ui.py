@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+from configparser import ConfigParser
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 import qtawesome as qta
-from PySide6.QtCore import QAbstractTableModel, QDateTime, QDir, QEvent, QLocale, QModelIndex, QSortFilterProxyModel, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFocusEvent, QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QAbstractTableModel, QDateTime, QDir, QEvent, QLocale, QModelIndex, QMimeDatabase, QSize, QSortFilterProxyModel, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFocusEvent, QIcon, QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemDelegate,
     QApplication,
@@ -650,11 +654,117 @@ class FileSearchGUI(QMainWindow):
         open_action = menu.addAction("Open")
         open_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(result_row.full_path)))
         show_in_folder_action = menu.addAction("Show in Folder")
-        show_in_folder_action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(result_row.full_path))))
+        show_in_folder_action.triggered.connect(lambda: self.show_in_folder(result_row.full_path))
         if self.can_rename_index(index):
+            if not result_row.is_dir:
+                self.add_open_with_menu(menu, result_row.full_path)
             rename_action = menu.addAction("Rename")
             rename_action.triggered.connect(lambda: self.begin_rename(index))
         menu.exec(self.view.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def show_in_folder(file_path: str) -> None:
+        """Reveal a result in KDE/GNOME file managers, or open it elsewhere."""
+        desktop_names = os.environ.get("XDG_CURRENT_DESKTOP", "").lower().replace(":", ";").split(";")
+        file_url = QUrl.fromLocalFile(file_path).toString()
+        file_manager = None
+        if any("kde" in name or "plasma" in name for name in desktop_names):
+            executable = shutil.which("dolphin")
+            if executable:
+                file_manager = [executable, "--select", file_url]
+        elif any("gnome" in name for name in desktop_names):
+            executable = shutil.which("nautilus")
+            if executable:
+                file_manager = [executable, "--select", file_url]
+
+        if file_manager:
+            try:
+                subprocess.Popen(file_manager)
+                return
+            except OSError:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
+
+    def add_open_with_menu(self, parent_menu: QMenu, file_path: str) -> None:
+        """Add registered applications for this file type to an Open With submenu."""
+        mime_type = QMimeDatabase().mimeTypeForFile(file_path).name()
+        try:
+            result = subprocess.run(
+                ["gio", "mime", mime_type],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as error:
+            QMessageBox.warning(self, "Open With", f"Could not find applications for this file type.\n\n{error}")
+            return
+
+        applications: list[str] = []
+        in_app_list = False
+        for line in result.stdout.splitlines():
+            if line.startswith("Registered applications:") or line.startswith("Recommended applications:"):
+                in_app_list = True
+                continue
+            if line and not line[0].isspace():
+                in_app_list = False
+            if in_app_list:
+                app_id = line.strip()
+                if app_id and app_id not in applications:
+                    applications.append(app_id)
+
+        if not applications:
+            return
+
+        open_with_menu = parent_menu.addMenu("Open With")
+        for app_id in applications:
+            name, icon, desktop_file = self.application_details(app_id)
+            action = open_with_menu.addAction(name)
+            if icon:
+                action_icon = QIcon(icon) if os.path.isabs(icon) else QIcon.fromTheme(icon)
+                if not action_icon.isNull():
+                    action.setIcon(QIcon(action_icon.pixmap(QSize(16, 16))))
+            action.triggered.connect(lambda checked=False, app=desktop_file or app_id, path=file_path: self.launch_with_application(app, path))
+
+    @staticmethod
+    def application_details(app_id: str) -> tuple[str, str | None, str | None]:
+        """Read an application's localized name and icon from its desktop entry."""
+        data_home = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+        data_dirs = os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(os.pathsep)
+        desktop_id = app_id.removesuffix(".desktop")
+        desktop_files = [desktop_id]
+        nested_id = desktop_id.replace("-", "/")
+        if nested_id != desktop_id:
+            desktop_files.append(nested_id)
+        locale_name = QLocale.system().name()
+        language = locale_name.split("_")[0]
+
+        for data_dir in [data_home, *data_dirs]:
+            for desktop_file in desktop_files:
+                entry_path = Path(data_dir) / "applications" / f"{desktop_file}.desktop"
+                if not entry_path.is_file():
+                    continue
+                entry = ConfigParser(interpolation=None, strict=False)
+                try:
+                    entry.read(entry_path, encoding="utf-8")
+                    section = entry["Desktop Entry"]
+                except (OSError, KeyError):
+                    continue
+                name = next((section[key] for key in (f"Name[{locale_name}]", f"Name[{language}]", "Name") if section.get(key)), desktop_id)
+                icon = section.get("Icon")
+                return name, icon or None, str(entry_path)
+        return desktop_id, None, None
+
+    def launch_with_application(self, desktop_file: str, file_path: str) -> None:
+        try:
+            subprocess.run(
+                ["gio", "launch", desktop_file, file_path],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as error:
+            details = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            QMessageBox.warning(self, "Open With", f"Could not launch the selected application.\n\n{details}")
 
     def _create_context_menu(self) -> QMenu:
         menu = QMenu(self)
