@@ -38,7 +38,8 @@ from PySide6.QtWidgets import (
 )
 
 from .file_icons import DEFAULT_FILE_ICON, FILE_ICON_MAP, FOLDER_ICON, TYPE_FILE_ICON, normalized_extension
-from .search import SearchOptions, SearchResult, iter_search_results
+from .search import SearchOptions, SearchResult, SearchResultMetadata
+from .search_backend import run_search
 from .settings import NO_QUICK_FILTER, AppSettings, QuickFilters, load_settings, save_settings
 
 
@@ -371,31 +372,44 @@ class SearchResultModel(QAbstractTableModel):
         bottom_right = self.index(len(self._results) - 1, column)
         self.dataChanged.emit(top_left, bottom_right, [Qt.ItemDataRole.DisplayRole])
 
-    def _row_from_result(self, result: SearchResult | str) -> ResultRow:
+    def _row_from_result(self, result: SearchResult | SearchResultMetadata | str) -> ResultRow:
         if isinstance(result, SearchResult):
             result_path = result.path
             is_dir = result.is_dir
             stat = result.stat_result
             name = result.name
+            size_bytes = stat.st_size if not is_dir else 0
+            created_on = stat.st_ctime
+            modified_on = stat.st_mtime
+        elif isinstance(result, SearchResultMetadata):
+            result_path = result.path
+            is_dir = result.is_dir
+            name = result.name
+            size_bytes = result.size_bytes if not is_dir else 0
+            created_on = result.created_on
+            modified_on = result.modified_on
         else:
             result_path = result
             is_dir = os.path.isdir(result_path)
             stat = os.stat(result_path)
             name = os.path.basename(result_path)
+            size_bytes = stat.st_size if not is_dir else 0
+            created_on = stat.st_ctime
+            modified_on = stat.st_mtime
 
         row = ResultRow(
             name=name,
             full_path=result_path,
             is_dir=is_dir,
-            size_bytes=stat.st_size if not is_dir else 0,
-            created_on=stat.st_ctime,
-            modified_on=stat.st_mtime,
+            size_bytes=size_bytes,
+            created_on=created_on,
+            modified_on=modified_on,
         )
         self._refresh_row_display_cache(row)
         self._refresh_row_sort_cache(row)
         return row
 
-    def add_result(self, result: SearchResult | str):
+    def add_result(self, result: SearchResult | SearchResultMetadata | str):
         try:
             new_row = self._row_from_result(result)
             self.beginInsertRows(QModelIndex(), len(self._results), len(self._results))
@@ -404,7 +418,7 @@ class SearchResultModel(QAbstractTableModel):
         except OSError:
             pass
 
-    def add_results(self, results: list[SearchResult | str]):
+    def add_results(self, results: list[SearchResult | SearchResultMetadata | str]):
         if not results:
             return
 
@@ -574,43 +588,36 @@ class DirectoryPathCompleter(QCompleter):
 
 
 class SearchWorker(QThread):
-    RESULT_BATCH_SIZE = 10
+    RESULT_BATCH_SIZE = 100
 
     finished = Signal()
     results_found = Signal(object)
     progress = Signal(int, int)
     error = Signal(str)
 
-    def __init__(self, options: SearchOptions):
+    def __init__(self, options: SearchOptions, backend: str = "python"):
         super().__init__()
         self.options = options
+        self.backend = backend
         self.cancel_requested = False
 
     def request_cancel(self):
         self.cancel_requested = True
 
-    def _emit_batch(self, batch: list[SearchResult]) -> None:
+    def _emit_batch(self, batch: list[SearchResult | SearchResultMetadata | str]) -> None:
         if batch:
             self.results_found.emit(batch.copy())
 
     def run(self):
-        pending_results: list[SearchResult] = []
         try:
-            for result in iter_search_results(
+            run_search(
                 self.options,
+                results_callback=self._emit_batch,
                 progress_callback=self.progress.emit,
                 cancel_callback=lambda: self.cancel_requested,
-            ):
-                pending_results.append(result)
-                if len(pending_results) >= self.RESULT_BATCH_SIZE:
-                    self._emit_batch(pending_results)
-                    pending_results.clear()
-
-                if self.cancel_requested:
-                    self._emit_batch(pending_results)
-                    return
-
-            self._emit_batch(pending_results)
+                batch_size=self.RESULT_BATCH_SIZE,
+                backend=self.backend,
+            )
         except Exception as exc:
             self.error.emit(str(exc))
         finally:
@@ -625,6 +632,9 @@ class FileSearchGUI(QMainWindow):
         self._search_failed = False
         self._search_in_progress = False
         self._loading_settings = False
+        self.search_backend = os.environ.get("FY_SEARCH_BACKEND", "python").strip().lower()
+        if self.search_backend not in {"python", "rust"}:
+            self.search_backend = "python"
 
         self.model = SearchResultModel()
         self.proxy_model = MultiSortProxyModel()
@@ -1020,6 +1030,19 @@ class FileSearchGUI(QMainWindow):
         self.show_full_path_action.toggled.connect(self.apply_show_full_path_setting)
         options_menu.addAction(self.show_full_path_action)
 
+        backend_menu = options_menu.addMenu("Search Backend")
+        self.search_backend_action_group = QActionGroup(self)
+        self.search_backend_action_group.setExclusive(True)
+        self.search_backend_actions: dict[str, QAction] = {}
+        for backend, label in (("python", "Python"), ("rust", "Rust")):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(self.search_backend == backend)
+            action.triggered.connect(lambda checked=False, value=backend: self.set_search_backend(value))
+            self.search_backend_action_group.addAction(action)
+            backend_menu.addAction(action)
+            self.search_backend_actions[backend] = action
+
         size_format_menu = options_menu.addMenu("Size Format")
         self.size_format_action_group = QActionGroup(self)
         self.size_format_action_group.setExclusive(True)
@@ -1143,12 +1166,18 @@ class FileSearchGUI(QMainWindow):
             quick_filter_extensions=self.quick_filters.extensions_for(self.quick_filter_combo.currentText()),
         )
 
-        self.worker = SearchWorker(options)
+        self.worker = SearchWorker(options, backend=self.search_backend)
         self.worker.results_found.connect(self.model.add_results)
         self.worker.progress.connect(self.update_progress)
         self.worker.error.connect(self.handle_search_error)
         self.worker.finished.connect(self.search_finished)
         self.worker.start()
+
+    def set_search_backend(self, backend: str) -> None:
+        if backend not in {"python", "rust"}:
+            return
+        self.search_backend = backend
+        self.search_backend_actions[backend].setChecked(True)
 
     def update_progress(self, checked, found):
         self.status_label.setText(f"Checked: {checked:,} | Matches: {found}")

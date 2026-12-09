@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.27.0"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "fy-search"
@@ -35,15 +35,19 @@ dependencies = [
 [project.gui-scripts]
 fy-search = "fy_search.app:run"
 
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+python-source = "."
+module-name = "fy_search._rust_search"
+features = ["pyo3/extension-module"]
+
 [dependency-groups]
 dev = [
+    "maturin>=1.7,<2.0",
     "py-spy>=0.3.14",
     "pyinstaller>=6.15",
     "watchfiles>=1.1",
 ]
-
-[tool.hatch.build.targets.wheel]
-packages = ["fy_search"]
 
 [tool.ruff]
 line-length = 160

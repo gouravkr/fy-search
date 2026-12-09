@@ -416,7 +416,7 @@ class GuiSettingsTests(unittest.TestCase):
             SearchResult("/tmp/demo3.txt", "demo3.txt", False, fake_stat),
         ]
 
-        with patch("fy_search.ui.iter_search_results", return_value=iter(fake_results)):
+        with patch("fy_search.search_backend.iter_search_results", return_value=iter(fake_results)):
             worker.run()
 
         self.assertEqual([[item.name for item in batch] for batch in emitted_batches], [["demo1.txt", "demo2.txt"], ["demo3.txt"]])

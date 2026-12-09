@@ -17,6 +17,12 @@ It is built with Python and packaged for distribution with `PyInstaller`.
 
 This application uses uv for dependency management.
 
+The Rust search extension is built with maturin and requires a Rust toolchain
+(`rustc` and `cargo`). `uv sync --group dev` builds it as part of installing
+the project. Python remains the default search backend; use
+`FY_SEARCH_BACKEND=rust` to select the Rust scanner. If the extension is not
+available, the app logs a warning and falls back to Python.
+
 Install dependencies:
 
 ```bash
@@ -27,6 +33,12 @@ Run the development hot-reload entrypoint:
 
 ```bash
 uv run --group dev python dev_run.py
+```
+
+To build or refresh the extension explicitly during development:
+
+```bash
+uv run maturin develop --manifest-path rust/Cargo.toml
 ```
 
 Run the production entrypoint:

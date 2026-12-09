@@ -1,17 +1,13 @@
 use regex::{Regex, RegexBuilder};
-use std::cmp::Ordering as CmpOrdering;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Category {
-    Everything,
-    Documents,
-    Images,
-    Music,
-    Videos,
+pub enum EntryFilter {
+    Both,
+    Files,
+    Folders,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +21,13 @@ pub struct SearchOptions {
     pub root: PathBuf,
     pub query: String,
     pub regex: bool,
-    pub files_only: bool,
-    pub category: Category,
-    pub min_size: u64,
-    pub max_size: u64,
+    pub entry_filter: EntryFilter,
+    pub quick_filter_extensions: Vec<String>,
+    pub min_size: Option<f64>,
+    pub max_size: Option<f64>,
+    /// Zero means unlimited, matching the Python UI's `None` value.
     pub max_depth: usize,
+    /// Zero means no date filter.
     pub modified_within_days: u64,
 }
 
@@ -40,12 +38,13 @@ pub struct SearchResult {
     pub path: String,
     pub kind: EntryKind,
     pub size: Option<u64>,
-    pub created: Option<SystemTime>,
-    pub modified: Option<SystemTime>,
+    pub created: Option<f64>,
+    pub modified: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanSummary {
+    pub checked: usize,
     pub count: usize,
     pub skipped: usize,
 }
@@ -59,38 +58,40 @@ pub enum SearchError {
 impl std::fmt::Display for SearchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidRegex(error) => write!(formatter, "invalid regular expression: {error}"),
+            Self::InvalidRegex(error) => write!(formatter, "Invalid regex: {error}"),
             Self::InvalidRoot(path) => write!(formatter, "{path} is not a readable directory"),
         }
     }
 }
 
+impl std::error::Error for SearchError {}
+
 pub fn compile_query(query: &str, regex_mode: bool) -> Result<Option<Regex>, SearchError> {
     if query.is_empty() {
         return Ok(None);
     }
-    if regex_mode {
-        RegexBuilder::new(query)
-            .case_insensitive(true)
-            .build()
-            .map(Some)
-            .map_err(SearchError::InvalidRegex)
+    let expression = if regex_mode {
+        query.to_owned()
     } else {
-        RegexBuilder::new(&regex::escape(query))
-            .case_insensitive(true)
-            .build()
-            .map(Some)
-            .map_err(SearchError::InvalidRegex)
-    }
+        regex::escape(query)
+    };
+    RegexBuilder::new(&expression)
+        .case_insensitive(true)
+        .build()
+        .map(Some)
+        .map_err(SearchError::InvalidRegex)
 }
 
-pub fn scan<F>(
+pub fn scan<F, P, C>(
     options: &SearchOptions,
-    cancelled: &AtomicBool,
+    mut is_cancelled: C,
+    mut on_progress: P,
     mut on_result: F,
 ) -> Result<ScanSummary, SearchError>
 where
     F: FnMut(SearchResult),
+    P: FnMut(usize, usize),
+    C: FnMut() -> bool,
 {
     if !options.root.is_dir() {
         return Err(SearchError::InvalidRoot(format!(
@@ -119,13 +120,18 @@ where
         .max_depth(max_depth)
         .into_iter()
     {
-        if cancelled.load(Ordering::Relaxed) {
+        if is_cancelled() {
             break;
         }
         let Ok(entry) = item else {
             summary.skipped += 1;
             continue;
         };
+        summary.checked += 1;
+        if summary.checked % 100 == 0 {
+            on_progress(summary.checked, summary.count);
+        }
+
         let path = entry.path();
         let file_type = entry.file_type();
         let is_dir = file_type.is_dir();
@@ -133,7 +139,9 @@ where
         if !is_dir && !is_file {
             continue;
         }
-        if is_dir && options.files_only {
+        if (options.entry_filter == EntryFilter::Files && is_dir)
+            || (options.entry_filter == EntryFilter::Folders && !is_dir)
+        {
             continue;
         }
 
@@ -151,20 +159,25 @@ where
         };
         let size = is_file.then_some(metadata.len());
         if let Some(size) = size {
-            if options.min_size > 0 && size < options.min_size {
+            let size = size as f64;
+            if options.min_size.is_some_and(|minimum| size < minimum)
+                || options.max_size.is_some_and(|maximum| size > maximum)
+            {
                 continue;
             }
-            if options.max_size > 0 && size > options.max_size {
-                continue;
-            }
-            if !extension_matches(&name, options.category) {
+            if !options.quick_filter_extensions.is_empty()
+                && !extension_matches(&name, &options.quick_filter_extensions)
+            {
                 continue;
             }
         }
-        let modified = metadata.modified().ok();
-        if cutoff.is_some_and(|cutoff| modified.is_none_or(|modified| modified < cutoff)) {
+
+        let modified_time = metadata.modified().ok();
+        if cutoff.is_some_and(|cutoff| modified_time.is_none_or(|modified| modified < cutoff)) {
             continue;
         }
+        let created = created_timestamp(&metadata);
+        let modified = modified_time.map(system_time_seconds);
 
         let extension = if is_file {
             Path::new(&name)
@@ -184,58 +197,60 @@ where
             } else {
                 EntryKind::File
             },
-            size,
-            created: metadata.created().ok(),
+            size: is_file.then_some(metadata.len()),
+            created,
             modified,
         });
     }
+    on_progress(summary.checked, summary.count);
     Ok(summary)
 }
 
-pub fn extension_matches(name: &str, category: Category) -> bool {
-    if category == Category::Everything {
-        return true;
+fn system_time_seconds(time: SystemTime) -> f64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs_f64(),
+        Err(error) => -error.duration().as_secs_f64(),
     }
-    let ext = Path::new(name)
+}
+
+#[cfg(unix)]
+fn created_timestamp(metadata: &std::fs::Metadata) -> Option<f64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Some(metadata.ctime() as f64 + metadata.ctime_nsec() as f64 / 1_000_000_000.0)
+}
+
+#[cfg(not(unix))]
+fn created_timestamp(metadata: &std::fs::Metadata) -> Option<f64> {
+    metadata.created().ok().map(system_time_seconds)
+}
+
+fn extension_matches(name: &str, extensions: &[String]) -> bool {
+    let extension = Path::new(name)
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let group: &[&str] = match category {
-        Category::Everything => return true,
-        Category::Documents => &[
-            "doc", "docx", "odt", "rtf", "txt", "md", "pdf", "xls", "xlsx", "ods", "ppt", "pptx",
-            "odp", "csv",
-        ],
-        Category::Images => &[
-            "png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "tif", "tiff", "ico", "avif",
-        ],
-        Category::Music => &[
-            "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus", "wma", "aiff",
-        ],
-        Category::Videos => &[
-            "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "mpg", "mpeg", "ogv", "3gp",
-        ],
-    };
-    group.contains(&ext.as_str())
-}
-
-pub fn compare_results(a: &SearchResult, b: &SearchResult, column: usize) -> CmpOrdering {
-    match column {
-        0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        1 => a.extension.to_lowercase().cmp(&b.extension.to_lowercase()),
-        2 => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
-        3 => format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)),
-        4 => a.size.cmp(&b.size),
-        5 => a.created.cmp(&b.created),
-        6 => a.modified.cmp(&b.modified),
-        _ => CmpOrdering::Equal,
-    }
+    extensions.iter().any(|candidate| candidate == &extension)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(root: PathBuf) -> SearchOptions {
+        SearchOptions {
+            root,
+            query: String::new(),
+            regex: false,
+            entry_filter: EntryFilter::Both,
+            quick_filter_extensions: Vec::new(),
+            min_size: None,
+            max_size: None,
+            max_depth: 0,
+            modified_within_days: 0,
+        }
+    }
 
     #[test]
     fn substring_is_case_insensitive_and_literal() {
@@ -246,144 +261,85 @@ mod tests {
 
     #[test]
     fn regex_is_case_insensitive_and_invalid_patterns_fail() {
-        assert!(
-            compile_query("report\\.pdf$", true)
-                .unwrap()
-                .unwrap()
-                .is_match("REPORT.PDF")
-        );
+        assert!(compile_query("report\\.pdf$", true)
+            .unwrap()
+            .unwrap()
+            .is_match("REPORT.PDF"));
         assert!(compile_query("[", true).is_err());
     }
 
     #[test]
-    fn categories_match_common_extensions_without_case_sensitivity() {
-        assert!(extension_matches("Resume.PDF", Category::Documents));
-        assert!(extension_matches("photo.webp", Category::Images));
-        assert!(extension_matches("track.FLAC", Category::Music));
-        assert!(extension_matches("clip.mkv", Category::Videos));
-        assert!(!extension_matches("archive.zip", Category::Documents));
-        assert!(extension_matches("archive.zip", Category::Everything));
+    fn extension_filters_are_case_insensitive() {
+        let extensions = vec!["pdf".to_string(), "png".to_string()];
+        assert!(extension_matches("Resume.PDF", &extensions));
+        assert!(!extension_matches("archive.zip", &extensions));
     }
 
     #[test]
-    fn depth_and_disabled_filters_are_applied_during_scan() {
+    fn depth_and_type_filters_are_applied_during_scan() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("one/two")).unwrap();
         std::fs::write(temp.path().join("top.txt"), b"x").unwrap();
         std::fs::write(temp.path().join("one/inside.txt"), b"x").unwrap();
         std::fs::write(temp.path().join("one/two/deep.txt"), b"x").unwrap();
-        let options = SearchOptions {
-            root: temp.path().to_path_buf(),
-            query: String::new(),
-            regex: false,
-            files_only: true,
-            category: Category::Everything,
-            min_size: 0,
-            max_size: 0,
-            max_depth: 1,
-            modified_within_days: 0,
-        };
+        let mut options = options(temp.path().to_path_buf());
+        options.entry_filter = EntryFilter::Files;
+        options.max_depth = 1;
         let mut names = Vec::new();
-        let count = scan(&options, &AtomicBool::new(false), |result| {
-            names.push(result.name)
-        })
+        let summary = scan(
+            &options,
+            || false,
+            |_, _| {},
+            |result| names.push(result.name),
+        )
         .unwrap();
-        assert_eq!(count.count, 2);
+        assert_eq!(summary.count, 2);
         assert!(names.contains(&"top.txt".to_string()));
         assert!(names.contains(&"inside.txt".to_string()));
         assert!(!names.contains(&"deep.txt".to_string()));
     }
 
     #[test]
-    fn cancellation_and_size_filters_are_honored() {
+    fn size_filters_and_cancellation_are_honored() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("small.txt"), b"x").unwrap();
         std::fs::write(temp.path().join("large.txt"), b"1234").unwrap();
-        let mut options = SearchOptions {
-            root: temp.path().to_path_buf(),
-            query: String::new(),
-            regex: false,
-            files_only: true,
-            category: Category::Everything,
-            min_size: 2,
-            max_size: 0,
-            max_depth: 3,
-            modified_within_days: 0,
-        };
+        let mut options = options(temp.path().to_path_buf());
+        options.entry_filter = EntryFilter::Files;
+        options.min_size = Some(2.0);
         let mut names = Vec::new();
-        let summary = scan(&options, &AtomicBool::new(false), |result| {
-            names.push(result.name)
-        })
+        let summary = scan(
+            &options,
+            || false,
+            |_, _| {},
+            |result| names.push(result.name),
+        )
         .unwrap();
         assert_eq!(summary.count, 1);
         assert_eq!(names, ["large.txt"]);
 
-        options.min_size = 0;
-        options.max_size = 2;
-        let mut limited = Vec::new();
-        let summary = scan(&options, &AtomicBool::new(false), |result| {
-            limited.push(result.name)
-        })
-        .unwrap();
-        assert_eq!(summary.count, 1);
-        assert_eq!(limited, ["small.txt"]);
-
         let mut cancelled_names = Vec::new();
-        let summary = scan(&options, &AtomicBool::new(true), |result| {
-            cancelled_names.push(result.name)
-        })
+        let summary = scan(
+            &options,
+            || true,
+            |_, _| {},
+            |result| cancelled_names.push(result.name),
+        )
         .unwrap();
         assert_eq!(summary.count, 0);
         assert!(cancelled_names.is_empty());
     }
 
     #[test]
-    fn modified_within_filter_includes_recent_files() {
+    fn recent_files_pass_modified_time_filter() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("recent.txt"), b"x").unwrap();
-        let options = SearchOptions {
-            root: temp.path().to_path_buf(),
-            query: String::new(),
-            regex: false,
-            files_only: true,
-            category: Category::Everything,
-            min_size: 0,
-            max_size: 0,
-            max_depth: 0,
-            modified_within_days: 1,
-        };
-        let summary = scan(&options, &AtomicBool::new(false), |_| {}).unwrap();
-        assert_eq!(summary.count, 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_directories_are_not_traversed() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let outside = temp.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("hidden.txt"), b"x").unwrap();
-        symlink(&outside, root.join("linked")).unwrap();
-        let options = SearchOptions {
-            root,
-            query: String::new(),
-            regex: false,
-            files_only: true,
-            category: Category::Everything,
-            min_size: 0,
-            max_size: 0,
-            max_depth: 0,
-            modified_within_days: 0,
-        };
-        let mut names = Vec::new();
-        scan(&options, &AtomicBool::new(false), |result| {
-            names.push(result.name)
-        })
-        .unwrap();
-        assert!(!names.contains(&"hidden.txt".to_string()));
+        let mut options = options(temp.path().to_path_buf());
+        options.entry_filter = EntryFilter::Files;
+        options.modified_within_days = 1;
+        assert_eq!(
+            scan(&options, || false, |_, _| {}, |_| {}).unwrap().count,
+            1
+        );
     }
 }

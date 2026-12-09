@@ -31,6 +31,18 @@ class SearchResult:
     stat_result: os.stat_result
 
 
+@dataclass(frozen=True)
+class SearchResultMetadata:
+    """Compact result metadata returned by the Rust backend."""
+
+    path: str
+    name: str
+    is_dir: bool
+    size_bytes: int
+    created_on: float
+    modified_on: float
+
+
 ProgressCallback = Callable[[int, int], None]
 CancelCallback = Callable[[], bool]
 
